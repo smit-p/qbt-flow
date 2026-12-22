@@ -22,7 +22,7 @@ Works with **qBittorrent and Transmission** (mixed freely), and reads streams fr
 
 - Python 3.8+ (no third-party packages — stdlib only)
 - qBittorrent 4.1+ with Web UI enabled (including 5.2+), and/or Transmission with RPC enabled
-- Plex, Jellyfin, Emby, or Tautulli (accessible via HTTP)
+- Plex, Jellyfin (including 12), Emby, or Tautulli (accessible via HTTP)
 
 ## Install
 
@@ -34,7 +34,7 @@ The interactive wizard walks you through:
 
 1. **Media sources** — select Plex / Jellyfin / Emby / Tautulli and enter URLs + tokens
 2. **Torrent clients** — add qBittorrent and/or Transmission instances (host, port, credentials)
-3. **Bandwidth** — enter your download/upload speeds (e.g. `1Gbps`, `50Mbps`)
+3. **Bandwidth** — enter your download/upload speeds (e.g. `1Gbps`, `50Mbps`) and, optionally, always-on torrent speed limits
 4. **Advanced options** — optionally configure the racing window
 
 It writes `config.env`, then offers to install a systemd service so qbt-flow starts on boot.
@@ -73,6 +73,10 @@ Every `config.env` setting is passed as an `-e` environment variable. The image 
 ## Configuration
 
 Copy `config.env.example` to `config.env` and edit the values. All settings can also be passed as environment variables.
+
+In `config.env`, a `#` with a space before it starts a comment. A `#` inside a value, such as a password, is kept.
+
+Speed settings accept bits (`40Mbps`, `1Gbps`) or bytes (`5MB/s`, `500KB/s`). Plain numbers are bits/sec for `TOTAL_BANDWIDTH` and `TOTAL_UPLOAD`, and bytes/sec everywhere else. A value that can't be read is treated as `0` and logs a warning at startup.
 
 | Variable | Default | Description |
 |---|---|---|

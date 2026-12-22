@@ -55,6 +55,9 @@ def _load_env():
                 line = re.sub(r"^export\s+", "", line)
                 if "=" in line:
                     k, v = line.split("=", 1)
+                    # Drop a trailing comment.  A '#' without whitespace before
+                    # it is part of the value (e.g. in a password).
+                    v = re.sub(r"\s+#.*$", "", v)
                     os.environ.setdefault(k.strip(), v.strip())
 
 _load_env()
@@ -97,7 +100,8 @@ def _parse_speed(raw, as_bits=False):
 
     By default the return unit follows the suffix: bits for bit-suffixes,
     bytes for byte-suffixes, and plain numbers pass through unchanged.  This is
-    fine for byte-denominated settings (MIN_QBT_*, thresholds, racing caps).
+    why byte-denominated settings (MIN_QBT_*, MAX_QBT_*, thresholds, racing
+    caps) go through _env_speed_limit(), which converts bits to bytes.
 
     Pass ``as_bits=True`` for bandwidth *totals* (TOTAL_BANDWIDTH / TOTAL_UPLOAD),
     which are consumed as bits/sec: a byte-suffixed value (e.g. "125MB/s") is
@@ -126,22 +130,42 @@ def _parse_speed(raw, as_bits=False):
     except ValueError:
         return 0
 
+# Collected while parsing, because the logger isn't configured yet at that point.
+# Emitted once `log` exists (see the Logging block).
+_config_warnings = []
+
+def _warn_if_unparsed(key, raw):
+    """Record a warning if *raw* is set but isn't a speed _parse_speed() knows."""
+    match = _SPEED_RE.match(raw)
+    if not raw.strip() or (match and match.group(2).lower() in _SPEED_MULTIPLIERS):
+        return
+    try:
+        float(raw)
+    except ValueError:
+        _config_warnings.append(
+            "Config warning: %s=%r could not be parsed — treating as 0 "
+            "(unrecognised suffix?). Use formats like '500KB', '1MB/s', '500000'."
+            % (key, raw)
+        )
+
 def _env_speed(key, default, as_bits=False):
     """Read a speed env-var, returning *default* if unset."""
     val = os.environ.get(key)
     if val is not None:
+        _warn_if_unparsed(key, val)
         return _parse_speed(val, as_bits=as_bits)
     return default
 
 def _env_speed_limit(key, default=0):
-    """Read a speed-limit env-var as whole bytes/sec (0 = unlimited).
+    """Read a byte-denominated speed env-var as whole bytes/sec.
 
     Unlike _env_speed(), bit suffixes are converted, so "40Mbps" and "5MB/s"
-    mean what they say.  Plain numbers are bytes/sec; negatives mean unlimited.
+    mean what they say.  Plain numbers are bytes/sec; negatives become 0.
     """
     val = os.environ.get(key)
     if val is None:
         return default
+    _warn_if_unparsed(key, val)
     speed = _parse_speed(val)
     match = _SPEED_RE.match(val)
     if match and match.group(2).lower() not in _BYTE_SPEED_SUFFIXES:
@@ -262,8 +286,8 @@ QBT_DYNAMIC_SPLIT = _env("QBT_DYNAMIC_SPLIT", "false").lower() in ("true", "1", 
 # dynamic split.  Torrents that are stalled (stalledDL / stalledUP state) are
 # always excluded regardless of this threshold.  Set to 0 to only exclude
 # stalled-state torrents.
-QBT_ACTIVE_DL_THRESHOLD = int(_env_speed("QBT_ACTIVE_DL_THRESHOLD", 0))  # bytes/sec
-QBT_ACTIVE_UL_THRESHOLD = int(_env_speed("QBT_ACTIVE_UL_THRESHOLD", 0))  # bytes/sec
+QBT_ACTIVE_DL_THRESHOLD = _env_speed_limit("QBT_ACTIVE_DL_THRESHOLD")  # bytes/sec
+QBT_ACTIVE_UL_THRESHOLD = _env_speed_limit("QBT_ACTIVE_UL_THRESHOLD")  # bytes/sec
 
 # Hard ceiling: never let qbt exceed this, whether or not anything is streaming.
 # 0 = unlimited.  Accepts 5MB/s, 40Mbps, or plain bytes/sec.  Wins over
@@ -271,27 +295,10 @@ QBT_ACTIVE_UL_THRESHOLD = int(_env_speed("QBT_ACTIVE_UL_THRESHOLD", 0))  # bytes
 MAX_QBT_DL_BYTES = _env_speed_limit("MAX_QBT_DL")
 MAX_QBT_UL_BYTES = _env_speed_limit("MAX_QBT_UL")
 
-# Warn if the env var was explicitly set but couldn't be parsed (unrecognised
-# suffix).  The logger isn't configured yet at this point in module load, so
-# collect the warnings and emit them once `log` exists (see the Logging block).
-_config_warnings = []
-for _thr_key, _thr_val in (("QBT_ACTIVE_DL_THRESHOLD", QBT_ACTIVE_DL_THRESHOLD),
-                            ("QBT_ACTIVE_UL_THRESHOLD", QBT_ACTIVE_UL_THRESHOLD),
-                            ("MAX_QBT_DL", MAX_QBT_DL_BYTES),
-                            ("MAX_QBT_UL", MAX_QBT_UL_BYTES)):
-    _raw = os.environ.get(_thr_key, "")
-    if _raw and _raw.strip() not in ("0", "") and _thr_val == 0:
-        _config_warnings.append(
-            "Config warning: %s=%r could not be parsed — treating as 0 "
-            "(unrecognised suffix?). Use formats like '500KB', '1MB/s', '500000'."
-            % (_thr_key, _raw)
-        )
-del _thr_key, _thr_val, _raw
-
 # Hard floor: never throttle qbt below this.  Accepts plain numbers (bytes/sec)
 # or suffixes: 10MB/s, 5MB/s, etc.
-MIN_QBT_DL_BYTES = int(_env_speed("MIN_QBT_DL", 10 * 1024 * 1024))   # 10 MB/s
-MIN_QBT_UL_BYTES = int(_env_speed("MIN_QBT_UL",  5 * 1024 * 1024))   #  5 MB/s
+MIN_QBT_DL_BYTES = _env_speed_limit("MIN_QBT_DL", 10 * 1024 * 1024)   # 10 MB/s
+MIN_QBT_UL_BYTES = _env_speed_limit("MIN_QBT_UL",  5 * 1024 * 1024)   #  5 MB/s
 
 # Safety buffer added on top of reported stream bitrates
 STREAM_OVERHEAD_FACTOR = _env_float("STREAM_OVERHEAD_FACTOR", 1.25)
@@ -338,8 +345,8 @@ RACING_INSTANCE_PORT  = _env_int("RACING_INSTANCE_PORT", 39001)
 
 # Hard caps for the NON-racing instance during the racing window.
 # Accepts plain numbers (bytes/sec) or suffixes: 1MB/s, 512KB/s, etc.
-RACING_NON_RACING_DL_LIMIT = int(_env_speed("RACING_NON_RACING_DL_LIMIT", 1 * 1024 * 1024))   # 1 MB/s
-RACING_NON_RACING_UL_LIMIT = int(_env_speed("RACING_NON_RACING_UL_LIMIT", 1 * 1024 * 1024))   # 1 MB/s
+RACING_NON_RACING_DL_LIMIT = _env_speed_limit("RACING_NON_RACING_DL_LIMIT", 1 * 1024 * 1024)   # 1 MB/s
+RACING_NON_RACING_UL_LIMIT = _env_speed_limit("RACING_NON_RACING_UL_LIMIT", 1 * 1024 * 1024)   # 1 MB/s
 
 LOG_FILE       = _env("LOG_FILE", str(_SCRIPT_DIR / "throttle.log"))
 LOG_LEVEL      = getattr(logging, _env("LOG_LEVEL", "INFO").upper(), logging.INFO)
@@ -368,7 +375,6 @@ log = logging.getLogger("qbt_flow")
 # Flush any config warnings collected before the logger was ready.
 for _msg in _config_warnings:
     log.warning("%s", _msg)
-del _config_warnings
 
 # ---------------------------------------------------------------------------
 # State

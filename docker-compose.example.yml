@@ -37,6 +37,10 @@ services:
       TOTAL_BANDWIDTH: "1Gbps"
       TOTAL_UPLOAD: "50Mbps"
       QBT_UPLOAD_FRACTION: "0.9"
+      # Always-on ceiling, even when nothing is streaming (default: unlimited).
+      # Replaces qBittorrent's own global limits, which qbt-flow overwrites:
+      # MAX_QBT_DL: "40MB/s"
+      # MAX_QBT_UL: "2MB/s"
 
       # --- Optional enhancements ---
       IGNORE_LAN_STREAMS: "true"     # don't throttle for streams to LAN clients
