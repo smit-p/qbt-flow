@@ -133,6 +133,21 @@ def _env_speed(key, default, as_bits=False):
         return _parse_speed(val, as_bits=as_bits)
     return default
 
+def _env_speed_limit(key, default=0):
+    """Read a speed-limit env-var as whole bytes/sec (0 = unlimited).
+
+    Unlike _env_speed(), bit suffixes are converted, so "40Mbps" and "5MB/s"
+    mean what they say.  Plain numbers are bytes/sec; negatives mean unlimited.
+    """
+    val = os.environ.get(key)
+    if val is None:
+        return default
+    speed = _parse_speed(val)
+    match = _SPEED_RE.match(val)
+    if match and match.group(2).lower() not in _BYTE_SPEED_SUFFIXES:
+        speed /= 8  # bits/sec → bytes/sec
+    return max(0, int(speed))
+
 # Size-suffix multipliers (for file sizes — base-1024)
 _SIZE_MULTIPLIERS = {
     "b": 1, "kb": 1024, "mb": 1024**2, "gb": 1024**3,
@@ -249,12 +264,21 @@ QBT_DYNAMIC_SPLIT = _env("QBT_DYNAMIC_SPLIT", "false").lower() in ("true", "1", 
 # stalled-state torrents.
 QBT_ACTIVE_DL_THRESHOLD = int(_env_speed("QBT_ACTIVE_DL_THRESHOLD", 0))  # bytes/sec
 QBT_ACTIVE_UL_THRESHOLD = int(_env_speed("QBT_ACTIVE_UL_THRESHOLD", 0))  # bytes/sec
+
+# Hard ceiling: never let qbt exceed this, whether or not anything is streaming.
+# 0 = unlimited.  Accepts 5MB/s, 40Mbps, or plain bytes/sec.  Wins over
+# MIN_QBT_* if the two conflict.
+MAX_QBT_DL_BYTES = _env_speed_limit("MAX_QBT_DL")
+MAX_QBT_UL_BYTES = _env_speed_limit("MAX_QBT_UL")
+
 # Warn if the env var was explicitly set but couldn't be parsed (unrecognised
 # suffix).  The logger isn't configured yet at this point in module load, so
 # collect the warnings and emit them once `log` exists (see the Logging block).
 _config_warnings = []
 for _thr_key, _thr_val in (("QBT_ACTIVE_DL_THRESHOLD", QBT_ACTIVE_DL_THRESHOLD),
-                            ("QBT_ACTIVE_UL_THRESHOLD", QBT_ACTIVE_UL_THRESHOLD)):
+                            ("QBT_ACTIVE_UL_THRESHOLD", QBT_ACTIVE_UL_THRESHOLD),
+                            ("MAX_QBT_DL", MAX_QBT_DL_BYTES),
+                            ("MAX_QBT_UL", MAX_QBT_UL_BYTES)):
     _raw = os.environ.get(_thr_key, "")
     if _raw and _raw.strip() not in ("0", "") and _thr_val == 0:
         _config_warnings.append(
@@ -268,10 +292,6 @@ del _thr_key, _thr_val, _raw
 # or suffixes: 10MB/s, 5MB/s, etc.
 MIN_QBT_DL_BYTES = int(_env_speed("MIN_QBT_DL", 10 * 1024 * 1024))   # 10 MB/s
 MIN_QBT_UL_BYTES = int(_env_speed("MIN_QBT_UL",  5 * 1024 * 1024))   #  5 MB/s
-
-# When no streams are active, remove all limits.
-NORMAL_DL_BYTES = 0  # unlimited
-NORMAL_UL_BYTES = 0  # unlimited
 
 # Safety buffer added on top of reported stream bitrates
 STREAM_OVERHEAD_FACTOR = _env_float("STREAM_OVERHEAD_FACTOR", 1.25)
@@ -293,11 +313,12 @@ IGNORE_LAN_STREAMS = _env("IGNORE_LAN_STREAMS", "false").lower() in ("true", "1"
 # supply it via ?token=... or an X-Webhook-Token header.  Empty = no auth.
 WEBHOOK_TOKEN = _env("WEBHOOK_TOKEN", "")
 
-# Behavior when media server is unreachable: "unlimited" or "keep" (last limits)
+# Behavior when media server is unreachable: "unlimited" (up to MAX_QBT_*) or
+# "keep" (last limits)
 UNREACHABLE_ACTION = _env("UNREACHABLE_ACTION", "keep")
 
-# Gradual ramp-up when streams stop: number of cycles (including final
-# unlimited) before removing all limits.  0 = instant.  Each step doubles.
+# Gradual ramp-up when streams stop: number of cycles (including the final one)
+# before returning to MAX_QBT_* (unlimited by default).  0 = instant.  Each step doubles.
 RAMP_UP_STEPS = _env_int("RAMP_UP_STEPS", 3)
 
 # Max exponential-backoff interval (seconds) when the media server is unreachable
@@ -942,6 +963,29 @@ def _is_racing_window():
         return hour >= RACING_WINDOW_START or hour < RACING_WINDOW_END
 
 
+def _cap(value, ceiling):
+    """Limit *value* to *ceiling*, where 0 means unlimited for both."""
+    return min(value or ceiling, ceiling) if ceiling else value
+
+
+def _fit_to_ceiling(shares, active, ceiling):
+    """Scale per-instance shares down so together they respect *ceiling*.
+
+    The MIN_QBT_* floors and the racing reserve are applied per instance, so the
+    shares can add up to more than the ceiling.  Idle instances only hold a
+    placeholder cap: it is bounded, but takes nothing away from active ones.
+    """
+    if not ceiling:
+        return shares
+    shares = [_cap(share, ceiling) for share in shares]
+    total = sum(share for share, is_active in zip(shares, active) if is_active)
+    return [
+        max(1, share * ceiling // max(total, ceiling)) if is_active
+        else max(1, min(share, ceiling // len(shares)))
+        for share, is_active in zip(shares, active)
+    ]
+
+
 def apply_limits(dl_bytes, ul_bytes, label, detail="", force=False):
     global last_dl_limit, last_ul_limit, last_racing_active, last_detail, last_activity, \
         last_alt_skipped, last_apply_failed
@@ -1016,8 +1060,8 @@ def apply_limits(dl_bytes, ul_bytes, label, detail="", force=False):
                       dl_diff * 100, ul_diff * 100)
             return
 
-    alt_skipped = False
-    apply_failed = False
+    dl_shares = []
+    ul_shares = []
     for client in clients:
         client_port = int(client.base.rsplit(":", 1)[-1])
         dl_cnt, ul_cnt = activity[id(client)]
@@ -1061,6 +1105,22 @@ def apply_limits(dl_bytes, ul_bytes, label, detail="", force=False):
                 c_ul = 0 if ul_bytes == 0 else max(ul_bytes // num_instances, MIN_QBT_UL_BYTES)
         else:
             c_dl, c_ul = dl_bytes, ul_bytes
+        dl_shares.append(c_dl)
+        ul_shares.append(c_ul)
+
+    if num_instances > 1 and (racing_active or QBT_SPLIT_BETWEEN_INSTANCES):
+        dl_shares = _fit_to_ceiling(
+            dl_shares, [activity[id(c)][0] > 0 for c in clients], MAX_QBT_DL_BYTES)
+        ul_shares = _fit_to_ceiling(
+            ul_shares, [activity[id(c)][1] > 0 for c in clients], MAX_QBT_UL_BYTES)
+
+    alt_skipped = False
+    apply_failed = False
+    for client, c_dl, c_ul in zip(clients, dl_shares, ul_shares):
+        client_port = int(client.base.rsplit(":", 1)[-1])
+        dl_cnt, ul_cnt = activity[id(client)]
+        is_dl_active = dl_cnt > 0
+        is_ul_active = ul_cnt > 0
 
         extra = ""
         if racing_active and num_instances > 1:
@@ -1123,14 +1183,16 @@ def calculate_limits(session_count, stream_bps):
 
     ul_bps = remaining_ul_bps * QBT_UPLOAD_FRACTION
 
-    # QBT_HEADROOM_FRACTION >= 1.0 means "don't throttle downloads" — use 0 (unlimited).
+    # QBT_HEADROOM_FRACTION >= 1.0 means "don't throttle downloads" — use the
+    # configured ceiling (0 = unlimited).
     # Values < 1.0 apply a proportional cap on remaining download bandwidth.
     if QBT_HEADROOM_FRACTION >= 1.0:
-        dl_bytes = NORMAL_DL_BYTES  # 0 = unlimited
+        dl_bytes = MAX_QBT_DL_BYTES
     else:
         dl_bps = remaining_dl_bps * QBT_HEADROOM_FRACTION
         dl_bytes = max(int(dl_bps / 8), MIN_QBT_DL_BYTES)
-    ul_bytes = max(int(ul_bps / 8), MIN_QBT_UL_BYTES)
+        dl_bytes = _cap(dl_bytes, MAX_QBT_DL_BYTES)
+    ul_bytes = _cap(max(int(ul_bps / 8), MIN_QBT_UL_BYTES), MAX_QBT_UL_BYTES)
 
     log.debug("Calc: streams=%.1f Mbps, reserved=%.1f Mbps (x%.2f), "
               "remaining DL=%.1f/UL=%.1f Mbps, result DL=%s UL=%s",
@@ -1308,6 +1370,8 @@ def main():
              QBT_HEADROOM_FRACTION, QBT_UPLOAD_FRACTION,
              STREAM_OVERHEAD_FACTOR, _fmt_speed(MIN_QBT_DL_BYTES),
              _fmt_speed(MIN_QBT_UL_BYTES))
+    log.info("  max DL=%s  max UL=%s",
+             _fmt_speed(MAX_QBT_DL_BYTES), _fmt_speed(MAX_QBT_UL_BYTES))
     log.info("  Unreachable=%s  ramp_steps=%d  split=%s%s",
              UNREACHABLE_ACTION, RAMP_UP_STEPS, QBT_SPLIT_BETWEEN_INSTANCES,
              " (dynamic)" if QBT_DYNAMIC_SPLIT else "")
@@ -1334,7 +1398,7 @@ def main():
                     log.warning("Entering UNREACHABLE state (action=%s)", UNREACHABLE_ACTION)
                 _status["label"] = "UNREACHABLE"
                 if UNREACHABLE_ACTION != "keep":
-                    apply_limits(NORMAL_DL_BYTES, NORMAL_UL_BYTES, "NORMAL")
+                    apply_limits(MAX_QBT_DL_BYTES, MAX_QBT_UL_BYTES, "NORMAL")
             else:
                 if _status["label"] == "UNREACHABLE":
                     log.info("Media server(s) reachable again")
@@ -1355,23 +1419,29 @@ def main():
                     if ramp_remaining > 0:
                         ramp_remaining -= 1
                         if ramp_remaining == 0:
-                            log.info("Ramp-up complete, removing limits")
-                            apply_limits(NORMAL_DL_BYTES, NORMAL_UL_BYTES, "NORMAL")
+                            log.info("Ramp-up complete, back to normal limits")
+                            apply_limits(MAX_QBT_DL_BYTES, MAX_QBT_UL_BYTES, "NORMAL")
                         else:
-                            ramp_dl *= 2
-                            ramp_ul *= 2
+                            ramp_dl = _cap(ramp_dl * 2, MAX_QBT_DL_BYTES)
+                            ramp_ul = _cap(ramp_ul * 2, MAX_QBT_UL_BYTES)
                             max_bw = int(TOTAL_BANDWIDTH_BPS / 8)
                             max_ul = int(TOTAL_UPLOAD_BPS / 8)
-                            if (ramp_dl and ramp_dl >= max_bw) or ramp_ul >= max_ul:
-                                log.info("Ramp-up reached line speed, removing limits")
-                                apply_limits(NORMAL_DL_BYTES, NORMAL_UL_BYTES, "NORMAL")
+                            # A direction already at its ceiling is done; it must
+                            # not cut the other direction's ramp short.
+                            dl_done = ramp_dl == MAX_QBT_DL_BYTES
+                            ul_done = ramp_ul == MAX_QBT_UL_BYTES
+                            if ((dl_done and ul_done)
+                                    or (not dl_done and ramp_dl >= max_bw)
+                                    or (not ul_done and ramp_ul >= max_ul)):
+                                log.info("Ramp-up reached full speed, back to normal limits")
+                                apply_limits(MAX_QBT_DL_BYTES, MAX_QBT_UL_BYTES, "NORMAL")
                                 ramp_remaining = 0
                             else:
                                 step = RAMP_UP_STEPS - ramp_remaining
                                 apply_limits(ramp_dl, ramp_ul, "RAMP-UP",
                                              f"step {step}/{RAMP_UP_STEPS}")
                     else:
-                        apply_limits(NORMAL_DL_BYTES, NORMAL_UL_BYTES, "NORMAL")
+                        apply_limits(MAX_QBT_DL_BYTES, MAX_QBT_UL_BYTES, "NORMAL")
                 else:
                     if prev_session_count == 0:
                         log.info("%d stream(s) detected, entering throttle mode", session_count)
@@ -1408,10 +1478,11 @@ def main():
                 log.debug("Re-polling early (woken by webhook)")
             wake_event.clear()
     finally:
-        # Remove throttles on exit so qBittorrent isn't left limited
+        # Remove throttles on exit so qBittorrent isn't left limited (beyond any
+        # ceiling the user configured)
         if not DRY_RUN:
-            log.info("Cleaning up — removing qbt speed limits")
-            apply_limits(0, 0, "SHUTDOWN", force=True)
+            log.info("Cleaning up — restoring normal qbt speed limits")
+            apply_limits(MAX_QBT_DL_BYTES, MAX_QBT_UL_BYTES, "SHUTDOWN", force=True)
         log.info("qbt_flow stopped")
 
 if __name__ == "__main__":

@@ -12,11 +12,11 @@ Works with **qBittorrent and Transmission** (mixed freely), and reads streams fr
 2. It sums the actual stream bitrates (not just media bitrate — real transcoded/direct-play bandwidth).
 3. It subtracts that usage (plus a headroom multiplier) from your total upload speed. Media streams consume upload bandwidth (server → viewer), so by default only upload is throttled. Download throttling is available but disabled by default.
 4. The remaining bandwidth is allocated to qBittorrent. If multiple instances are configured, the limit is split evenly between them (configurable), then pushed to each instance via the Web API.
-5. If no streams are active, limits are gradually ramped up (configurable steps) before going unlimited.
+5. If no streams are active, limits are gradually ramped up (configurable steps) before going unlimited (or back to your `MAX_QBT_DL` / `MAX_QBT_UL` ceiling, if set).
 6. **Racing window**: during configurable hours, the racing instance gets priority bandwidth while all other instances are hard-capped — regardless of stream activity.
 7. **Exponential backoff**: when the media server is unreachable, retries back off exponentially (2s → 4s → 8s … up to a configurable max) to reduce log noise and unnecessary requests.
 8. **Status endpoint**: optional HTTP server exposes a JSON snapshot at `/status` and Prometheus-compatible metrics at `/metrics`.
-9. On shutdown (SIGTERM/SIGINT), limits are automatically removed so qBittorrent isn't left throttled.
+9. On shutdown (SIGTERM/SIGINT), limits are automatically removed (or returned to `MAX_QBT_DL` / `MAX_QBT_UL`) so qBittorrent isn't left throttled.
 
 ## Requirements
 
@@ -97,12 +97,14 @@ Copy `config.env.example` to `config.env` and edit the values. All settings can 
 | `QBT_RESPECT_ALT_LIMITS` | `false` | When `true`, skip any instance that has qBittorrent's *alternative* speed limits toggled on (Transmission turtle mode too), leaving the limits you set manually untouched |
 | `MIN_QBT_DL` | `10MB/s` | Minimum download limit — qbt is never throttled below this |
 | `MIN_QBT_UL` | `5MB/s` | Minimum upload limit |
+| `MAX_QBT_DL` | `0` (unlimited) | Maximum download limit, applied even when nothing is streaming. Accepts `5MB/s`, `40Mbps`, or plain bytes/sec |
+| `MAX_QBT_UL` | `0` (unlimited) | Same as above for upload |
 | `STREAM_OVERHEAD_FACTOR` | `1.25` | Multiplier on stream bitrates to account for buffering |
 | `POLL_INTERVAL` | `15` | Seconds between media server session polls |
 | `POLL_INTERVAL_ACTIVE` | (= `POLL_INTERVAL`) | Poll interval while streaming/ramping. Set lower (e.g. `5`) to react faster when active without polling hard while idle |
 | `IGNORE_LAN_STREAMS` | `false` | Skip streams playing to a LAN client (private/loopback/link-local IP; also Plex's `local` flag) — they use no WAN upload, so no throttling needed |
 | `REQUEST_TIMEOUT` | `10` | HTTP request timeout in seconds |
-| `UNREACHABLE_ACTION` | `keep` | What to do when all media servers are down: `keep` (retain last limits) or `unlimited` |
+| `UNREACHABLE_ACTION` | `keep` | What to do when all media servers are down: `keep` (retain last limits) or `unlimited` (up to `MAX_QBT_DL` / `MAX_QBT_UL`) |
 | `RAMP_UP_STEPS` | `3` | Cycles to ramp from throttled → unlimited when streams stop (0 = instant). Each step doubles the limit |
 | `BACKOFF_MAX_INTERVAL` | `300` | Max per-server exponential backoff (seconds) when a media server is unreachable |
 | `STATUS_PORT` | `0` (disabled) | Port for the status / metrics / webhook HTTP endpoint. Set to e.g. `9101` to enable |
@@ -151,6 +153,19 @@ If `TOTAL_UPLOAD=50Mbps` and your media server is streaming a 20 Mbps 4K file:
 - qbt upload limit = 25 × 0.9 = 22.5 Mbps = ~2.8 MB/s
 - qbt download is left unlimited (streams don't use download bandwidth)
 
+### Always-on speed limit
+
+By default qbt-flow removes qBittorrent's speed limits when nothing is streaming, which replaces any global limit you set in qBittorrent itself. If you want a permanent cap (for example, to keep latency down on a connection without router QoS), set it in qbt-flow instead:
+
+```env
+MAX_QBT_DL=40MB/s
+MAX_QBT_UL=2MB/s
+```
+
+qbt-flow uses these limits when idle and still throttles below them while something is streaming. They also stay in place when qbt-flow exits, and they win over `MIN_QBT_DL` / `MIN_QBT_UL` if the two conflict.
+
+With multiple instances the ceiling is shared between them, unless `QBT_SPLIT_BETWEEN_INSTANCES=false`, in which case each instance gets the full amount (except during the racing window). With `QBT_DYNAMIC_SPLIT=true`, an idle instance that starts transferring can briefly push the total over the ceiling until the next poll.
+
 ### Racing window
 
 When `RACING_WINDOW_ENABLED=true`, during the configured hours (default: midnight to 7 AM), the racing instance gets all available bandwidth while other instances are hard-capped at `RACING_NON_RACING_DL_LIMIT` / `RACING_NON_RACING_UL_LIMIT` (default: 1 MB/s each). This prevents long-term media downloads from competing with time-sensitive racing torrents.
@@ -196,7 +211,7 @@ Transmission uses its RPC API (turtle mode maps to `QBT_RESPECT_ALT_LIMITS`); li
 
 ### Gradual ramp-up
 
-When streams stop, bandwidth limits ramp up gradually instead of jumping straight to unlimited. This avoids a sudden spike that could saturate your connection before qBittorrent's rate limiter adapts.
+When streams stop, bandwidth limits ramp up gradually instead of jumping straight to unlimited (or your `MAX_QBT_*` ceiling). This avoids a sudden spike that could saturate your connection before qBittorrent's rate limiter adapts.
 
 `RAMP_UP_STEPS` controls how many cycles the ramp takes (default: 3). Each step doubles the limit. Set to `0` for the old instant-unlimited behaviour.
 

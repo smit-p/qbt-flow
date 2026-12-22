@@ -4,6 +4,7 @@ test_qbt_flow.py
 Unit tests for qbt_flow.py — stdlib only (unittest + unittest.mock).
 """
 
+import itertools
 import json
 import os
 import sys
@@ -2734,7 +2735,7 @@ class TestCalculateLimitsHeadroomOne(unittest.TestCase):
         """QBT_HEADROOM_FRACTION=1.0 should result in DL=0 (unlimited)."""
         m.QBT_HEADROOM_FRACTION = 1.0
         dl, ul, _ = m.calculate_limits(2, 100_000_000)
-        self.assertEqual(dl, m.NORMAL_DL_BYTES)  # 0
+        self.assertEqual(dl, m.MAX_QBT_DL_BYTES)  # 0
 
     def test_headroom_below_one_throttles_dl(self):
         """Fractions < 1.0 should cap DL."""
@@ -3061,6 +3062,248 @@ class TestMainLoopMultiCycle(unittest.TestCase):
         args = shutdown[0].args
         force_val = kw.get("force") or (len(args) > 3 and args[3])
         self.assertTrue(force_val)
+
+
+# ---------------------------------------------------------------------------
+# MAX_QBT_DL / MAX_QBT_UL — ceiling that also applies when nothing is streaming
+# ---------------------------------------------------------------------------
+
+MB = 1024 * 1024
+
+
+class TestSpeedLimitParsing(unittest.TestCase):
+    def _parse(self, value):
+        with patch.dict("os.environ", {"MAX_QBT_UL": value}):
+            return m._env_speed_limit("MAX_QBT_UL")
+
+    def test_unset_is_unlimited(self):
+        with patch.dict("os.environ"):
+            os.environ.pop("MAX_QBT_UL", None)
+            self.assertEqual(m._env_speed_limit("MAX_QBT_UL"), 0)
+
+    def test_byte_suffixes(self):
+        self.assertEqual(self._parse("5MB/s"), 5 * MB)
+        self.assertEqual(self._parse("512KB"), 512 * 1024)
+
+    def test_bit_suffixes_are_converted_to_bytes(self):
+        self.assertEqual(self._parse("40Mbps"), 5_000_000)
+        self.assertEqual(self._parse("1 Gbps"), 125_000_000)
+
+    def test_plain_number_is_bytes(self):
+        self.assertEqual(self._parse("5000000"), 5_000_000)
+
+    def test_zero_empty_negative_and_garbage_are_unlimited(self):
+        for value in ("0", "", "-1", "fast"):
+            self.assertEqual(self._parse(value), 0, value)
+
+
+class _CeilingTestCase(unittest.TestCase):
+    """Overrides module globals for one test and restores them afterwards."""
+
+    DEFAULTS = dict(
+        MAX_QBT_DL_BYTES=0, MAX_QBT_UL_BYTES=0,
+        MIN_QBT_DL_BYTES=10 * MB, MIN_QBT_UL_BYTES=5 * MB,
+        TOTAL_BANDWIDTH_BPS=1_000_000_000, TOTAL_UPLOAD_BPS=1_000_000_000,
+        QBT_HEADROOM_FRACTION=1.0, QBT_UPLOAD_FRACTION=0.9,
+        STREAM_OVERHEAD_FACTOR=1.25,
+        QBT_SPLIT_BETWEEN_INSTANCES=True, QBT_DYNAMIC_SPLIT=False,
+        QBT_RESPECT_ALT_LIMITS=False, RACING_WINDOW_ENABLED=False,
+        RACING_INSTANCE_PORT=39001,
+        RACING_NON_RACING_DL_LIMIT=MB, RACING_NON_RACING_UL_LIMIT=MB,
+        PLEX_TOKEN="test-token", QBT_INSTANCES=[("h", 8080, "u", "p", "http")],
+        UNREACHABLE_ACTION="keep", RAMP_UP_STEPS=3, DRY_RUN=False,
+        last_dl_limit=None, last_ul_limit=None, last_racing_active=None,
+        last_detail=None, last_activity={}, last_alt_skipped=False,
+        last_apply_failed=False,
+    )
+
+    def setUp(self):
+        self.configure(**self.DEFAULTS)
+        m._status["label"] = "NORMAL"
+        m.stop_event.clear()
+        m.wake_event.clear()
+        self.addCleanup(m.stop_event.clear)
+        self.addCleanup(m.wake_event.clear)
+
+    def configure(self, **values):
+        for name, value in values.items():
+            patcher = patch.object(m, name, value)
+            patcher.start()
+            self.addCleanup(patcher.stop)
+
+    def make_clients(self, *activity):
+        """One mock client per (dl_count, ul_count); the first is the racer."""
+        clients = []
+        for i, counts in enumerate(activity):
+            client = MagicMock()
+            client.base = "http://localhost:%d" % (39001 + i)
+            client.ensure_logged_in.return_value = True
+            client.set_speed_limits.return_value = True
+            client.get_torrent_activity.return_value = counts
+            clients.append(client)
+        self.configure(clients=clients)
+        return clients
+
+    @staticmethod
+    def limits(clients):
+        return [c.set_speed_limits.call_args[0] for c in clients]
+
+
+class TestCeilingCalculateLimits(_CeilingTestCase):
+    def test_ceiling_applies_while_streaming(self):
+        self.configure(MAX_QBT_DL_BYTES=20 * MB, MAX_QBT_UL_BYTES=8 * MB)
+        self.assertEqual(m.calculate_limits(1, 10_000_000)[:2], (20 * MB, 8 * MB))
+
+    def test_stream_throttle_below_ceiling_wins(self):
+        self.configure(TOTAL_UPLOAD_BPS=100_000_000, MAX_QBT_UL_BYTES=11 * MB)
+        _, ul, _ = m.calculate_limits(1, 40_000_000)
+        self.assertEqual(ul, int(50_000_000 * 0.9 / 8))
+
+    def test_ceiling_wins_over_floor(self):
+        self.configure(MAX_QBT_UL_BYTES=2 * MB)
+        _, ul, _ = m.calculate_limits(1, 10_000_000_000)
+        self.assertEqual(ul, 2 * MB)
+
+    def test_ceiling_applies_to_download_headroom(self):
+        self.configure(QBT_HEADROOM_FRACTION=0.8, MAX_QBT_DL_BYTES=20 * MB)
+        dl, _, _ = m.calculate_limits(1, 0)
+        self.assertEqual(dl, 20 * MB)
+
+    def test_zero_budget_is_not_mistaken_for_unlimited(self):
+        self.configure(MIN_QBT_UL_BYTES=0, MAX_QBT_UL_BYTES=2 * MB)
+        _, ul, _ = m.calculate_limits(1, 10_000_000_000)
+        self.assertEqual(ul, 2 * MB)
+
+
+class TestCeilingApplyLimits(_CeilingTestCase):
+    def apply_normal(self):
+        m.apply_limits(m.MAX_QBT_DL_BYTES, m.MAX_QBT_UL_BYTES, "NORMAL")
+
+    def test_single_instance_gets_full_ceiling(self):
+        self.configure(MAX_QBT_DL_BYTES=40 * MB, MAX_QBT_UL_BYTES=2 * MB)
+        clients = self.make_clients((1, 1))
+        self.apply_normal()
+        self.assertEqual(self.limits(clients), [(40 * MB, 2 * MB)])
+
+    def test_only_one_direction_capped(self):
+        self.configure(MAX_QBT_UL_BYTES=2 * MB)
+        clients = self.make_clients((1, 1), (1, 1))
+        self.apply_normal()
+        self.assertEqual(self.limits(clients), [(0, MB), (0, MB)])
+
+    def test_floor_does_not_push_split_over_ceiling(self):
+        # MIN is 10/5 MB/s per instance, more than the whole ceiling.
+        self.configure(MAX_QBT_DL_BYTES=8 * MB, MAX_QBT_UL_BYTES=4 * MB)
+        clients = self.make_clients((1, 1), (1, 1))
+        self.apply_normal()
+        self.assertEqual(self.limits(clients), [(4 * MB, 2 * MB)] * 2)
+
+    def test_no_split_gives_each_instance_the_ceiling(self):
+        self.configure(MAX_QBT_DL_BYTES=8 * MB, MAX_QBT_UL_BYTES=4 * MB,
+                       QBT_SPLIT_BETWEEN_INSTANCES=False)
+        clients = self.make_clients((1, 1), (1, 1))
+        self.apply_normal()
+        self.assertEqual(self.limits(clients), [(8 * MB, 4 * MB)] * 2)
+
+    def test_idle_instance_does_not_eat_into_active_share(self):
+        self.configure(MAX_QBT_DL_BYTES=8 * MB, MAX_QBT_UL_BYTES=4 * MB,
+                       QBT_DYNAMIC_SPLIT=True)
+        clients = self.make_clients((3, 3), (0, 0))
+        self.apply_normal()
+        self.assertEqual(self.limits(clients), [(8 * MB, 4 * MB), (4 * MB, 2 * MB)])
+
+    def test_zero_floor_does_not_strangle_idle_instance(self):
+        # 0 means unlimited, so it must become the ceiling's share, not ~0 B/s.
+        self.configure(MAX_QBT_UL_BYTES=4 * MB, MIN_QBT_UL_BYTES=0,
+                       QBT_DYNAMIC_SPLIT=True)
+        clients = self.make_clients((1, 1), (0, 0))
+        self.apply_normal()
+        self.assertEqual([ul for _, ul in self.limits(clients)], [4 * MB, 2 * MB])
+
+    def test_active_total_never_exceeds_ceiling(self):
+        """Sweep split modes, floors, racing and torrent counts."""
+        combos = itertools.product(
+            (1, 2, 3),                             # instances
+            (300 * 1024, 3 * MB, 50 * MB),         # ceiling
+            (0, 5 * MB),                           # floor
+            (0, MB),                               # non-racing cap
+            (False, True),                         # dynamic split
+            (False, True),                         # racing window
+            ((1, 1, 1), (500, 1, 0), (0, 0, 0)),   # active torrents
+            (1.0, 0.1),                            # budget as part of ceiling
+        )
+        for n, ceiling, floor, race_cap, dynamic, racing, counts, part in combos:
+            with self.subTest(n=n, ceiling=ceiling, floor=floor, race_cap=race_cap,
+                              dynamic=dynamic, racing=racing, counts=counts, part=part), \
+                 patch.multiple(m, MAX_QBT_DL_BYTES=ceiling, MAX_QBT_UL_BYTES=ceiling,
+                                MIN_QBT_DL_BYTES=floor, MIN_QBT_UL_BYTES=floor,
+                                RACING_NON_RACING_DL_LIMIT=race_cap,
+                                RACING_NON_RACING_UL_LIMIT=race_cap,
+                                QBT_DYNAMIC_SPLIT=dynamic, last_dl_limit=None), \
+                 patch.object(m, "_is_racing_window", return_value=racing):
+                clients = self.make_clients(*[(c, c) for c in counts[:n]])
+                m.apply_limits(int(ceiling * part), int(ceiling * part), "NORMAL")
+                got = self.limits(clients)
+                idle_matters = dynamic and not racing and any(counts[:n])
+                for direction in (0, 1):
+                    shares = [g[direction] for g in got]
+                    self.assertTrue(all(1 < s <= ceiling for s in shares), shares)
+                    active = [s for s, c in zip(shares, counts) if c or not idle_matters]
+                    self.assertLessEqual(sum(active), ceiling)
+
+
+@patch("qbt_flow._start_status_server")
+@patch("qbt_flow.apply_limits")
+@patch("qbt_flow.get_sessions")
+class TestCeilingMainLoop(_CeilingTestCase):
+    def run_main(self, mock_sessions, mock_apply, sessions, argv=("prog",)):
+        """Run main() over *sessions*, returning (dl, ul, label) per apply."""
+        remaining = list(sessions)
+
+        def next_session():
+            result = remaining.pop(0)
+            if not remaining:
+                m.stop_event.set()
+            return result
+
+        def record(dl, ul, *_args, **_kwargs):
+            m.last_dl_limit, m.last_ul_limit = dl, ul
+
+        mock_sessions.side_effect = next_session
+        mock_apply.side_effect = record
+        with patch("sys.argv", list(argv)), \
+             patch.object(m.wake_event, "wait", return_value=False):
+            m.main()
+        return [c.args[:3] for c in mock_apply.call_args_list]
+
+    def test_idle_uses_ceiling_and_keeps_it_on_shutdown(self, sessions, apply, _srv):
+        self.configure(MAX_QBT_DL_BYTES=40 * MB, MAX_QBT_UL_BYTES=2 * MB)
+        self.assertEqual(self.run_main(sessions, apply, [(0, 0)]), [
+            (40 * MB, 2 * MB, "NORMAL"), (40 * MB, 2 * MB, "SHUTDOWN")])
+
+    def test_default_is_still_unlimited(self, sessions, apply, _srv):
+        self.assertEqual(self.run_main(sessions, apply, [(0, 0)]), [
+            (0, 0, "NORMAL"), (0, 0, "SHUTDOWN")])
+
+    def test_unreachable_unlimited_respects_ceiling(self, sessions, apply, _srv):
+        self.configure(MAX_QBT_UL_BYTES=2 * MB, UNREACHABLE_ACTION="unlimited")
+        self.assertEqual(self.run_main(sessions, apply, [(-1, 0)])[0],
+                         (0, 2 * MB, "NORMAL"))
+
+    def test_ramp_up_never_exceeds_ceiling(self, sessions, apply, _srv):
+        self.configure(MAX_QBT_DL_BYTES=40 * MB, MAX_QBT_UL_BYTES=40 * MB,
+                       TOTAL_UPLOAD_BPS=400_000_000, RAMP_UP_STEPS=6)
+        calls = self.run_main(
+            sessions, apply, [(1, 250_000_000)] + [(0, 0)] * 6)
+        throttled = calls[0][1]
+        self.assertLess(throttled, 10 * MB)
+        # Download is at its ceiling throughout, and must not end the upload ramp.
+        self.assertEqual(calls[1:4], [
+            (40 * MB, throttled * 2, "RAMP-UP"),
+            (40 * MB, throttled * 4, "RAMP-UP"),
+            (40 * MB, 40 * MB, "NORMAL"),
+        ])
+        self.assertTrue(all(dl <= 40 * MB and ul <= 40 * MB for dl, ul, _ in calls))
 
 
 if __name__ == "__main__":
