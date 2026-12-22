@@ -545,8 +545,15 @@ def _get_jellyfin_emby_sessions(url=None, token=None, path_prefix="", server_typ
     url = url or JELLYFIN_URL or EMBY_URL
     token = token or JELLYFIN_TOKEN or EMBY_TOKEN
     req_url = f"{url}{path_prefix}/Sessions"
+    # Jellyfin 12 removed the legacy X-Emby-Token header (401 Unauthorized);
+    # the Authorization: MediaBrowser scheme works on every Jellyfin release.
+    # Emby still expects X-Emby-Token.
+    if server_type == "Jellyfin":
+        auth_headers = {"Authorization": f'MediaBrowser Token="{token}"'}
+    else:
+        auth_headers = {"X-Emby-Token": token}
     req = Request(req_url, headers={
-        "X-Emby-Token": token,
+        **auth_headers,
         "Accept": "application/json",
     })
     try:

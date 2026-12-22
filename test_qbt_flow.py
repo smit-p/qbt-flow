@@ -1845,6 +1845,21 @@ class TestJellyfinEmbySessions(unittest.TestCase):
             count, bps = m.get_jellyfin_sessions()
         self.assertEqual(count, 2)
 
+    def test_jellyfin_uses_mediabrowser_authorization_header(self):
+        # Jellyfin 12 rejects the legacy X-Emby-Token header with 401.
+        with patch("qbt_flow.urlopen", return_value=_make_response(b"[]")) as mock_open:
+            m.get_jellyfin_sessions()
+        req = mock_open.call_args[0][0]
+        self.assertEqual(req.get_header("Authorization"), 'MediaBrowser Token="test-token"')
+        self.assertIsNone(req.get_header("X-emby-token"))
+
+    def test_emby_keeps_x_emby_token_header(self):
+        with patch("qbt_flow.urlopen", return_value=_make_response(b"[]")) as mock_open:
+            m.get_emby_sessions()
+        req = mock_open.call_args[0][0]
+        self.assertEqual(req.get_header("X-emby-token"), "test-token")
+        self.assertIsNone(req.get_header("Authorization"))
+
     def test_jellyfin_active_session(self):
         data = json.dumps([
             {
