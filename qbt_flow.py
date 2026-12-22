@@ -36,7 +36,7 @@ from urllib.request import urlopen, Request
 from urllib.parse import urlencode, urlparse, parse_qs
 from urllib.error import URLError, HTTPError
 
-__version__ = "1.5.0"
+__version__ = "1.6.0"
 
 # ---------------------------------------------------------------------------
 # Config loader
