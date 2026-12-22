@@ -231,12 +231,16 @@ bw_dl=$(ask_d "Download speed" "1Gbps")
 bw_ul=$(ask "Upload speed ${DIM}(blank = same as download)${RESET}: ")
 min_dl=$(ask_d "Min torrent download floor" "10MB/s")
 min_ul=$(ask_d "Min torrent upload floor" "5MB/s")
+max_dl=$(ask "Max torrent download, always on ${DIM}(blank = unlimited)${RESET}: ")
+max_ul=$(ask "Max torrent upload, always on ${DIM}(blank = unlimited)${RESET}: ")
 
 add "# Bandwidth"
 add "TOTAL_BANDWIDTH=$bw_dl"
 [[ -n "$bw_ul" ]] && add "TOTAL_UPLOAD=$bw_ul"
 add "MIN_QBT_DL=$min_dl"
 add "MIN_QBT_UL=$min_ul"
+[[ -n "$max_dl" ]] && add "MAX_QBT_DL=$max_dl"
+[[ -n "$max_ul" ]] && add "MAX_QBT_UL=$max_ul"
 add ""
 
 # ── 4. Advanced ──────────────────────────────────────────────────────────────

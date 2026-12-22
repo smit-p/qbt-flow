@@ -7,6 +7,7 @@ Unit tests for qbt_flow.py — stdlib only (unittest + unittest.mock).
 import itertools
 import json
 import os
+import subprocess
 import sys
 import threading
 import unittest
@@ -1705,7 +1706,6 @@ class TestConfigWarningStartup(unittest.TestCase):
     emitted before the logger was constructed."""
 
     def _import_with(self, env_extra):
-        import subprocess
         env = dict(os.environ)
         env["QBT_INSTANCES"] = "localhost:8080:admin:pass"
         env["LOG_FILE"] = os.devnull
@@ -1723,6 +1723,22 @@ class TestConfigWarningStartup(unittest.TestCase):
         # The warning must still be surfaced.
         self.assertIn("could not be parsed", result.stderr + result.stdout)
 
+    def test_unparseable_speed_settings_all_warn(self):
+        for key in ("TOTAL_BANDWIDTH", "TOTAL_UPLOAD", "MIN_QBT_DL", "MAX_QBT_UL",
+                    "RACING_NON_RACING_UL_LIMIT"):
+            with self.subTest(key=key):
+                result = self._import_with({key: "5 apples"})
+                self.assertEqual(result.returncode, 0, msg=result.stderr)
+                self.assertIn("%s='5 apples' could not be parsed" % key,
+                              result.stderr + result.stdout)
+
+    def test_zero_and_negative_do_not_warn(self):
+        for value in ("0", "0MB/s", "-1", ""):
+            with self.subTest(value=value):
+                result = self._import_with({"MAX_QBT_UL": value})
+                self.assertEqual(result.returncode, 0, msg=result.stderr)
+                self.assertNotIn("could not be parsed", result.stderr + result.stdout)
+
     def test_valid_threshold_imports_cleanly(self):
         result = self._import_with({"QBT_ACTIVE_DL_THRESHOLD": "500KB"})
         self.assertEqual(result.returncode, 0, msg=result.stderr)
@@ -1730,6 +1746,41 @@ class TestConfigWarningStartup(unittest.TestCase):
 
 
 class TestLoadEnv(unittest.TestCase):
+    def _load(self, line):
+        """Load one 'KEY=value' line and return the resulting value."""
+        from unittest.mock import mock_open
+        with patch.dict("os.environ"), \
+             patch("pathlib.Path.exists", return_value=True), \
+             patch("builtins.open", mock_open(read_data=line + "\n")):
+            key = line.split("=", 1)[0]
+            os.environ.pop(key, None)
+            m._load_env()
+            return os.environ[key]
+
+    def test_inline_comments_are_stripped(self):
+        self.assertEqual(self._load("TOTAL_UPLOAD=50Mbps       # 50 Mbps up"), "50Mbps")
+        self.assertEqual(self._load("TOTAL_UPLOAD=50Mbps\t#up"), "50Mbps")
+        self.assertEqual(self._load("LOG_FILE= # stdout only"), "")
+
+    def test_hash_inside_value_is_kept(self):
+        self.assertEqual(self._load("QBT_INSTANCES=h:1:u:pa#ss#"), "h:1:u:pa#ss#")
+        self.assertEqual(self._load("PLEX_TOKEN=#abc"), "#abc")
+
+    def test_documented_env_examples_parse_when_copied_verbatim(self):
+        root = Path(m.__file__).parent
+        text = (root / "README.md").read_text(encoding="utf-8")
+        text += (root / "config.env.example").read_text(encoding="utf-8")
+        checked = 0
+        for line in text.splitlines():
+            line = line.lstrip("#").strip()
+            name = line.split("=", 1)[0]
+            if name.startswith(("TOTAL_", "MIN_QBT_", "MAX_QBT_", "RACING_NON_RACING_")) \
+                    and name.isupper() and "=" in line:
+                with self.subTest(line=line):
+                    self.assertGreater(m._parse_speed(self._load(line)), 0)
+                    checked += 1
+        self.assertGreaterEqual(checked, 10)
+
     def test_load_env_skips_comments_and_blanks(self):
         from unittest.mock import mock_open
         fake_content = "# comment\n\nFOO_TEST_VAR=hello\nexport BAR_TEST_VAR=world\n"
@@ -1844,6 +1895,21 @@ class TestJellyfinEmbySessions(unittest.TestCase):
         with patch("qbt_flow.urlopen", return_value=_make_response(data)):
             count, bps = m.get_jellyfin_sessions()
         self.assertEqual(count, 2)
+
+    def test_jellyfin_uses_mediabrowser_authorization_header(self):
+        # Jellyfin 12 rejects the legacy X-Emby-Token header with 401.
+        with patch("qbt_flow.urlopen", return_value=_make_response(b"[]")) as mock_open:
+            m.get_jellyfin_sessions()
+        req = mock_open.call_args[0][0]
+        self.assertEqual(req.get_header("Authorization"), 'MediaBrowser Token="test-token"')
+        self.assertIsNone(req.get_header("X-emby-token"))
+
+    def test_emby_keeps_x_emby_token_header(self):
+        with patch("qbt_flow.urlopen", return_value=_make_response(b"[]")) as mock_open:
+            m.get_emby_sessions()
+        req = mock_open.call_args[0][0]
+        self.assertEqual(req.get_header("X-emby-token"), "test-token")
+        self.assertIsNone(req.get_header("Authorization"))
 
     def test_jellyfin_active_session(self):
         data = json.dumps([
@@ -3072,6 +3138,21 @@ MB = 1024 * 1024
 
 
 class TestSpeedLimitParsing(unittest.TestCase):
+    def test_byte_settings_accept_bit_suffixes(self):
+        code = ("import qbt_flow as m; print(m.MIN_QBT_DL_BYTES, m.MIN_QBT_UL_BYTES, "
+                "m.MAX_QBT_DL_BYTES, m.RACING_NON_RACING_DL_LIMIT, "
+                "m.RACING_NON_RACING_UL_LIMIT, m.QBT_ACTIVE_DL_THRESHOLD, "
+                "m.QBT_ACTIVE_UL_THRESHOLD)")
+        env = dict(os.environ, LOG_FILE="", **{key: "40Mbps" for key in (
+            "MIN_QBT_DL", "MIN_QBT_UL", "MAX_QBT_DL", "RACING_NON_RACING_DL_LIMIT",
+            "RACING_NON_RACING_UL_LIMIT", "QBT_ACTIVE_DL_THRESHOLD",
+            "QBT_ACTIVE_UL_THRESHOLD")})
+        result = subprocess.run([sys.executable, "-c", code], env=env, text=True,
+                                cwd=str(Path(m.__file__).parent),
+                                stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+        self.assertEqual(result.returncode, 0, msg=result.stderr)
+        self.assertEqual(result.stdout.split(), ["5000000"] * 7)
+
     def _parse(self, value):
         with patch.dict("os.environ", {"MAX_QBT_UL": value}):
             return m._env_speed_limit("MAX_QBT_UL")
